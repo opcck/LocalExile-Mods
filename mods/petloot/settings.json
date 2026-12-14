@@ -104,6 +104,12 @@
             "type": "bool",
             "default": false,
             "label": "Stackable map fragments"
+          },
+          "storeInStash": {
+            "type": "bool",
+            "default": false,
+            "label": "Auto-stash to affinity tabs",
+            "description": "Deposit pet-looted items directly into matching affinity stash tabs, falling back to your inventory when no affinity tab matches or has room."
           }
         }
       }
@@ -131,6 +137,12 @@
       "type": "bool",
       "default": false,
       "label": "Stackable map fragments"
+    },
+    "storeInStash": {
+      "type": "bool",
+      "default": false,
+      "label": "Auto-stash to affinity tabs",
+      "description": "Deposit pet-looted items directly into matching affinity stash tabs, falling back to your inventory when no affinity tab matches or has room."
     }
   }
 }

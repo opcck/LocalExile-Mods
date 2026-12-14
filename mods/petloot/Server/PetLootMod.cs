@@ -11,6 +11,7 @@ public sealed class PetLootMod : IMod
         public bool AllCurrency { get; init; }
         public bool DivinationCards { get; init; }
         public bool MapFragments { get; init; }
+        public bool StoreInStash { get; init; }
     }
     public sealed record Choices(bool Enabled, bool Gold, int Range, bool CommonCurrency,
         Dictionary<string, int> Rules, Dictionary<string, Profile> Profiles)
@@ -19,6 +20,7 @@ public sealed class PetLootMod : IMod
         public bool AllCurrency { get; init; }
         public bool DivinationCards { get; init; }
         public bool MapFragments { get; init; }
+        public bool StoreInStash { get; init; }
     }
 
     static readonly HashSet<string> Common = new(StringComparer.OrdinalIgnoreCase)
@@ -56,7 +58,7 @@ public sealed class PetLootMod : IMod
             lock (player.Pets)
                 return player.Pets.ContainsKey(id) ? speed * ProfileOf(player).MovementSpeed : speed;
         });
-        GameEvents.Command(mod.Manifest.Id, "petloot", "/petloot [on|off|toggle|list|nearby|gold|common|range|speed|allow|block|remove|reset]", Command);
+        GameEvents.Command(mod.Manifest.Id, "petloot", "/petloot [on|off|toggle|list|nearby|gold|common|stash|range|speed|allow|block|remove|reset]", Command);
         mod.Log("opt-in pet pickup; /petloot for this character's rules.");
     }
 
@@ -80,10 +82,61 @@ public sealed class PetLootMod : IMod
                     {
                         MovementSpeed = choices.MovementSpeed, AllCurrency = choices.AllCurrency,
                         DivinationCards = choices.DivinationCards, MapFragments = choices.MapFragments,
+                        StoreInStash = choices.StoreInStash,
                     };
     }
 
     sealed record Candidate(uint Id, WorldItemObject Item, ItemCatalog.BaseType Type);
+    sealed record StashPickup(AccountStash Stash, int Tab, AccountStash.Stacking Stacked, uint RestId = 0, WorldItemObject? Rest = null);
+
+    static StashPickup? TakeToAffinityStash(Player player, uint id, WorldItemObject ground)
+    {
+        var origin = player.Instance.Ground.Origin(id);
+        if ((!origin.Shared && !ReferenceEquals(origin.By, player)) || Game.HardcoreProgressBlocked(player)) return null;
+        if (player.Instance.Ground.AllocatedToOther(id, player)) return null;
+        if (Game.IsGold(ground) || Game.ShapeOf(ground.Item) is not { MaxStack: > 1 }) return null;
+
+        var stash = Game.PersonalStashOf(player);
+        if (stash.FindAffinityTab(ground.Item, Game.ShapeOf) is not int tab) return null;
+
+        var held = player.Instance.Ground.AllocationOf(id);
+        if (player.Instance.Ground.Take(id, ground) is null) return null;
+
+        var stacked = Game.KeepOnGroundIfNotSaved(player, ground,
+            () => stash.AddStacked(tab, ground.Item, Game.ShapeOf, out _), id);
+        if (stacked is null || !stacked.Any)
+        {
+            player.Instance.Ground.Restore(id, ground, origin.By, origin.Shared, held);
+            return null;
+        }
+
+        WorldItemObject? rest = null;
+        uint restId = 0;
+        if (stacked.Left > 0)
+        {
+            rest = ground with { Item = ground.Item with { StackSize = (ushort)stacked.Left } };
+            restId = player.Instance.Ground.Add(rest, origin.By, shared: origin.Shared, justDropped: false);
+            player.Instance.Ground.Allocate(restId, held);
+        }
+        return new(stash, tab, stacked, restId, rest);
+    }
+
+    static async Task SendStashPickup(Player player, uint id, StashPickup pickup)
+    {
+        if (pickup.Rest is { } rest)
+            await Game.SendWorldCreate(player, pickup.RestId,
+                InstanceEntities.CreateObject(pickup.RestId, InstanceEntities.ObjectTypeHash(WorldItemObject.MetadataPath),
+                    Game.GroundBlob(player, pickup.RestId, rest, justDropped: false)),
+                $"0x02bb create remainder 0x{pickup.RestId:x} from 0x{id:x}");
+        await Game.SendWorldRemoval(player, id, $"0x02bd remove world item 0x{id:x} (petloot affinity stash)");
+        if (player.StashOpened)
+        {
+            uint[] gone = [.. pickup.Stacked.Changed.Select(i => i.Id)];
+            InventoryItem[] now = [.. pickup.Stacked.Changed, .. pickup.Stacked.Added];
+            await Game.SendTabChange(player, pickup.Stash, pickup.Tab, gone, now,
+                $"0x00bf petloot affinity stash tab {pickup.Tab}");
+        }
+    }
 
     bool Active(Player player) => mod.Lifetime.IsActive && Game.CurrentGameRules && !player.Closed
         && !player.LeavingArea && !player.Paused && player.Connection.PlayerSent && player.PlayerLife > 0 && !player.RageRetired
@@ -195,6 +248,7 @@ public sealed class PetLootMod : IMod
             if (drop.Id != state.Item && !await StartWalk(player, state, drop)) return;
             var to = (X: drop.Item.GridX, Y: drop.Item.GridY);
             Game.GroundPickup? pickup = null;
+            StashPickup? stashPickup = null;
             lock (player.Pets)
             {
                 if (Active(player) && state.Pet is uint id && player.Pets.TryGetValue(id, out var pet) && Visible(player, drop.Id)
@@ -206,13 +260,20 @@ public sealed class PetLootMod : IMod
                     if (Accept(drop, current) && Distance(owner.X, owner.Y, to.X, to.Y) <= Math.Clamp(current.Range, 5, 100))
                     {
                         if (Distance(collector.X, collector.Y, to.X, to.Y) <= 2)
-                            pickup = Game.TakeGroundStack(player, drop.Id, drop.Item);
+                        {
+                            if (current.StoreInStash)
+                                stashPickup = TakeToAffinityStash(player, drop.Id, drop.Item);
+                            if (stashPickup is null)
+                                pickup = Game.TakeGroundStack(player, drop.Id, drop.Item);
+                        }
                         else if (state.Seconds - state.Started < 10) return;
                     }
                 }
             }
             state.Item = null;
-            if (pickup is not null)
+            if (stashPickup is not null)
+                await SendStashPickup(player, drop.Id, stashPickup);
+            else if (pickup is not null)
                 await Game.SendPickup(player, drop.Id, pickup);
             else state.RetryAfter[drop.Id] = state.Seconds + 2;
 
@@ -239,9 +300,9 @@ public sealed class PetLootMod : IMod
             if (action is "status" or "list")
             {
                 string rules = string.Join(", ", profile.Rules.OrderBy(r => r.Key).Select(r => $"{r.Key}: {(r.Value == 0 ? "blocked" : "min " + r.Value)}"));
-                await player.Commands!.Reply($"Pet Loot: {(profile.Enabled ? "on" : "paused")}; gold {profile.Gold}; common currency {profile.CommonCurrency}; all currency {profile.AllCurrency}; cards {profile.DivinationCards}; fragments {profile.MapFragments}; range {profile.Range}; pet speed {profile.MovementSpeed.ToString(System.Globalization.CultureInfo.InvariantCulture)}x.\n"
+                await player.Commands!.Reply($"Pet Loot: {(profile.Enabled ? "on" : "paused")}; gold {profile.Gold}; common currency {profile.CommonCurrency}; all currency {profile.AllCurrency}; cards {profile.DivinationCards}; fragments {profile.MapFragments}; auto-stash {profile.StoreInStash}; range {profile.Range}; pet speed {profile.MovementSpeed.ToString(System.Globalization.CultureInfo.InvariantCulture)}x.\n"
                     + $"Overrides: {(rules.Length == 0 ? "none" : rules)}\n"
-                    + "/petloot on|off|toggle; gold|common on|off; range 5-100; speed 0.25-10; allow <item> [minimum]; block|remove <item>; nearby; reset");
+                    + "/petloot on|off|toggle; gold|common|stash on|off; range 5-100; speed 0.25-10; allow <item> [minimum]; block|remove <item>; nearby; reset");
                 return;
             }
             if (action == "nearby")
@@ -252,8 +313,13 @@ public sealed class PetLootMod : IMod
             }
             if (action is "on" or "off" or "toggle")
                 profile = profile with { Enabled = action == "on" || action == "toggle" && !profile.Enabled };
-            else if (action is "gold" or "common" && args.Length == 2 && args[1] is "on" or "off")
-                profile = action == "gold" ? profile with { Gold = args[1] == "on" } : profile with { CommonCurrency = args[1] == "on" };
+            else if (action is "gold" or "common" or "stash" && args.Length == 2 && args[1] is "on" or "off")
+                profile = action switch
+                {
+                    "gold" => profile with { Gold = args[1] == "on" },
+                    "common" => profile with { CommonCurrency = args[1] == "on" },
+                    _ => profile with { StoreInStash = args[1] == "on" },
+                };
             else if (action == "range" && args.Length == 2 && int.TryParse(args[1], out int range) && range is >= 5 and <= 100)
                 profile = profile with { Range = range };
             else if (action == "speed")
